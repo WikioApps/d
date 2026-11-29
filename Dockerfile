@@ -8,7 +8,6 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -186,7 +185,7 @@ func main() {
 }
 EOF
 
-CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /tmp/proxy main.go
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /tmp/proxy main.go
 
 FROM alpine:3.20
 
