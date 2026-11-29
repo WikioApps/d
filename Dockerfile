@@ -55,8 +55,9 @@ function wipeMediaDir() {
   fs.mkdirSync(HLS_DIR, { recursive: true });
 }
 
-function downloadBackup() {
+function downloadBackup(urlStr = VIDEO_URL, redirects = 0) {
   return new Promise((resolve, reject) => {
+    if (redirects > 5) return reject(new Error("Too many redirects"));
     state.phase = "downloading";
     state.bytesDone = 0;
     state.bytesTotal = 0;
@@ -64,7 +65,7 @@ function downloadBackup() {
 
     let target;
     try {
-      target = new URL(VIDEO_URL);
+      target = new URL(urlStr);
     } catch (err) {
       return reject(new Error(`Invalid VIDEO_URL: ${err.message}`));
     }
@@ -73,6 +74,12 @@ function downloadBackup() {
     let lastLog = Date.now();
 
     const req = lib.get(target, { headers: { "User-Agent": "Mozilla/5.0" } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        const nextUrl = new URL(res.headers.location, target).toString();
+        res.resume();
+        return downloadBackup(nextUrl, redirects + 1).then(resolve, reject);
+      }
+
       if (res.statusCode < 200 || res.statusCode >= 300) {
         res.resume();
         return reject(new Error(`Upstream status ${res.statusCode}`));
@@ -126,7 +133,7 @@ function downloadBackup() {
 function segmentToHls() {
   return new Promise((resolve, reject) => {
     state.phase = "segmenting";
-    log("INFO", `Slicing ${BACKUP_FILE} into HLS segments (${HLS_TIME}s, copy codecs, no subs)`);
+    log("INFO", `Slicing ${BACKUP_FILE} into fMP4 HLS segments (${HLS_TIME}s, hvc1 copy)`);
 
     const args = [
       "-y",
@@ -134,9 +141,16 @@ function segmentToHls() {
       "warning",
       "-i",
       BACKUP_FILE,
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a:0?",
       "-sn",
+      "-dn",
       "-c",
       "copy",
+      "-tag:v",
+      "hvc1",
       "-f",
       "hls",
       "-hls_time",
@@ -145,8 +159,14 @@ function segmentToHls() {
       "vod",
       "-hls_flags",
       "independent_segments",
+      "-hls_segment_type",
+      "fmp4",
+      "-hls_fmp4_init_filename",
+      "init.mp4",
+      "-hls_base_url",
+      "/hls/",
       "-hls_segment_filename",
-      path.join(HLS_DIR, "seg_%05d.ts"),
+      path.join(HLS_DIR, "seg_%05d.m4s"),
       PLAYLIST_FILE,
     ];
 
@@ -156,8 +176,8 @@ function segmentToHls() {
     ff.on("close", (code) => {
       if (code !== 0) return reject(new Error(`ffmpeg exited with code ${code}`));
       const files = fs.readdirSync(HLS_DIR);
-      state.segmentsCount = files.filter((f) => f.endsWith(".ts")).length;
-      log("INFO", `HLS complete: ${state.segmentsCount} segments in ${HLS_DIR}`);
+      state.segmentsCount = files.filter((f) => f.endsWith(".m4s")).length;
+      log("INFO", `HLS complete: ${state.segmentsCount} fMP4 segments in ${HLS_DIR}`);
       resolve();
     });
   });
@@ -169,7 +189,7 @@ function cleanupExtraFiles() {
   fs.rmSync(PART_FILE, { force: true });
 
   const allowedHls = new Set(
-    fs.readdirSync(HLS_DIR).filter((f) => f === "index.m3u8" || /^seg_\d{5}\.ts$/.test(f))
+    fs.readdirSync(HLS_DIR).filter((f) => f === "index.m3u8" || f === "init.mp4" || /^seg_\d{5}\.m4s$/.test(f))
   );
   for (const f of fs.readdirSync(HLS_DIR)) {
     if (!allowedHls.has(f)) {
@@ -189,11 +209,7 @@ function cleanupExtraFiles() {
 async function runPipeline() {
   try {
     wipeMediaDir();
-    if (!fs.existsSync(BACKUP_FILE)) {
-      await downloadBackup();
-    } else {
-      log("INFO", `Using existing backup ${BACKUP_FILE}`);
-    }
+    await downloadBackup();
     await segmentToHls();
     cleanupExtraFiles();
     state.phase = "ready";
@@ -206,6 +222,13 @@ async function runPipeline() {
 }
 
 const server = http.createServer((req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    return res.end();
+  }
+
   const cleanUrl = (req.url || "/").split("?")[0];
 
   if (cleanUrl === "/source.mkv" || cleanUrl.endsWith("/source.mkv")) {
@@ -232,7 +255,9 @@ const server = http.createServer((req, res) => {
 
   if (cleanUrl.startsWith("/hls/")) {
     const fileName = path.basename(cleanUrl);
-    if (!/^seg_\d{5}\.ts$/.test(fileName)) {
+    const isInit = fileName === "init.mp4";
+    const isSeg = /^seg_\d{5}\.m4s$/.test(fileName);
+    if (!isInit && !isSeg) {
       res.writeHead(404, { "Content-Type": "text/plain" });
       return res.end("Not found");
     }
@@ -243,7 +268,7 @@ const server = http.createServer((req, res) => {
     }
     const stat = fs.statSync(segPath);
     res.writeHead(200, {
-      "Content-Type": "video/MP2T",
+      "Content-Type": isInit ? "video/mp4" : "video/iso.segment",
       "Content-Length": stat.size,
       "Cache-Control": "public, max-age=86400",
     });
@@ -271,9 +296,9 @@ const server = http.createServer((req, res) => {
 </head>
 <body>
 <div class="box">
-  <h2 style="margin:0">HLS Chunk Streamer</h2>
+  <h2 style="margin:0">HLS fMP4 Streamer</h2>
   <div class="row"><span>Pipeline Phase</span><span id="ph" class="wait">${state.phase.toUpperCase()}</span></div>
-  <div class="row"><span>HLS Segments</span><span id="seg">${state.segmentsCount}</span></div>
+  <div class="row"><span>fMP4 Segments</span><span id="seg">${state.segmentsCount}</span></div>
   <div class="row"><span>Master M3U8</span><a href="${m3u8Url}">${m3u8Url}</a></div>
   <div class="row" style="border:0;padding:0"><span>Backup File</span><code>/tmp/media/source.mkv (not served)</code></div>
 </div>
