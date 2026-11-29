@@ -126,7 +126,7 @@ function downloadBackup() {
 function segmentToHls() {
   return new Promise((resolve, reject) => {
     state.phase = "segmenting";
-    log("INFO", `Slicing ${BACKUP_FILE} into HLS segments (${HLS_TIME}s, copy codecs)`);
+    log("INFO", `Slicing ${BACKUP_FILE} into HLS segments (${HLS_TIME}s, copy codecs, no subs)`);
 
     const args = [
       "-y",
@@ -134,8 +134,7 @@ function segmentToHls() {
       "warning",
       "-i",
       BACKUP_FILE,
-      "-map",
-      "0",
+      "-sn",
       "-c",
       "copy",
       "-f",
@@ -209,7 +208,6 @@ async function runPipeline() {
 const server = http.createServer((req, res) => {
   const cleanUrl = (req.url || "/").split("?")[0];
 
-  // Block direct access to source.mkv backup so only HLS chunks are served
   if (cleanUrl === "/source.mkv" || cleanUrl.endsWith("/source.mkv")) {
     res.writeHead(403, { "Content-Type": "text/plain" });
     return res.end("Backup file is not served directly.");
