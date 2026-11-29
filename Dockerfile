@@ -7,21 +7,26 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /tmp/app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        tar \
-    && ARCH="$(uname -m)" \
-    && case "$ARCH" in \
-         x86_64)  ST_ARCH="x86_64" ;; \
-         aarch64) ST_ARCH="aarch64" ;; \
-         *) echo "Unsupported arch: $ARCH" && exit 1 ;; \
-       esac \
-    && curl -fsSL "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${ST_ARCH}.tgz" -o /tmp/speedtest.tgz \
-    && tar -xzf /tmp/speedtest.tgz -C /usr/local/bin speedtest \
-    && chmod 755 /usr/local/bin/speedtest \
-    && rm -f /tmp/speedtest.tgz \
-    && apt-get purge -y curl tar && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+RUN python - <<'EOF'
+import os, platform, tarfile, urllib.request
+
+arch = platform.machine()
+st_arch = {"x86_64": "x86_64", "aarch64": "aarch64"}.get(arch)
+if not st_arch:
+    raise SystemExit(f"Unsupported arch: {arch}")
+
+url = f"https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-{st_arch}.tgz"
+tgz_path = "/tmp/speedtest.tgz"
+urllib.request.urlretrieve(url, tgz_path)
+
+with tarfile.open(tgz_path, "r:gz") as tf:
+    member = tf.getmember("speedtest")
+    member.name = "speedtest"
+    tf.extract(member, path="/usr/local/bin")
+
+os.chmod("/usr/local/bin/speedtest", 0o755)
+os.remove(tgz_path)
+EOF
 
 COPY <<'EOF' /tmp/app/server.py
 import json
@@ -45,7 +50,6 @@ def run_speedtest():
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "speedtest failed")
 
     raw = json.loads(proc.stdout)
-    # Ookla reports bandwidth in bytes/sec; convert to Mbps (megabits/sec)
     dl_mbps = round((raw.get("download", {}).get("bandwidth", 0) * 8) / 1_000_000, 2)
     ul_mbps = round((raw.get("upload", {}).get("bandwidth", 0) * 8) / 1_000_000, 2)
 
